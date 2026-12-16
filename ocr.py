@@ -9,17 +9,17 @@
 import sys
 import time
 import numpy as np
-from PyQt5.QtCore import (Qt, QTimer, QThread, pyqtSignal, QRect, QRectF,
+from PyQt5.QtCore import (Qt, QTimer, QThread, QRect, QRectF,
                           QPointF, QEvent)
 from PyQt5.QtGui import QColor, QPainter, QPen, QPainterPath
 from PyQt5.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QTextEdit,
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPlainTextEdit,
     QLabel, QPushButton, QCheckBox, QFileDialog, QFrame
 )
 
 # OCR 引擎（RapidOCR：模型随包附带，无需联网下载）
 from rapidocr_onnxruntime import RapidOCR
-from PIL import ImageGrab, Image
+from PIL import ImageGrab, Image, ImageOps
 
 # ---------------- 配置 ----------------
 DEFAULT_SIZE = 500        # 识别框默认边长（像素）
@@ -66,7 +66,7 @@ QLabel#winSub    { color: #7c8698; font-size: 11px; }
 QLabel#status    { color: #9fb6d4; font-size: 11px; padding: 3px 8px;
                    background: rgba(255, 255, 255, 14); border-radius: 9px; }
 QLabel#watermark { color: #5c6779; font-size: 10px; }
-QTextEdit {
+QPlainTextEdit {
     background: rgba(12, 14, 19, 200);
     color: #dfe6f0;
     border: 1px solid rgba(255, 255, 255, 22);
@@ -76,7 +76,8 @@ QTextEdit {
     font-size: 12px;
     selection-background-color: rgba(0, 209, 255, 110);
 }
-QTextEdit:focus { border: 1px solid rgba(0, 209, 255, 130); }
+QPlainTextEdit:focus { border: 1px solid rgba(0, 209, 255, 130); }
+QPushButton#copy:disabled { color: #757e8c; }
 QPushButton {
     background: rgba(255, 255, 255, 18);
     color: #d6deea;
@@ -88,6 +89,9 @@ QPushButton {
 QPushButton:hover   { background: rgba(0, 209, 255, 42);
                       border: 1px solid rgba(0, 209, 255, 120); color: #ffffff; }
 QPushButton:pressed { background: rgba(0, 209, 255, 78); }
+QPushButton#scan { color: #091b24; background: #55d9f4; font-weight: 600; }
+QPushButton#scan:hover { background: #81e7fb; }
+QPushButton#scan:pressed { background: #36b9d6; }
 QPushButton#titleBtn, QPushButton#closeBtn {
     background: transparent; border: none; color: #8b95a6;
     padding: 2px 6px; font-size: 13px; border-radius: 7px;
@@ -115,9 +119,9 @@ QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
  
 """
 CAPTURE_MARGIN = 10       # 截屏时向内收缩，避免拍到红框自身
-INTERVAL_MS = 3000        # 策略：每三秒识别一次（毫秒）
+INTERVAL_MS = 750         # 检查画面变化的间隔（毫秒）
 CONF_THRES = 0.5          # 置信度阈值（切块缝合稳定后误识减少，过滤边界噪声片段）
-WM_RGB_THRES = 215        # 水印屏蔽阈值：R、G、B 三个通道都大于该值的像素置为纯白
+WM_RGB_THRES = 239        # 水印屏蔽阈值：R、G、B 三个通道都大于该值的像素置为纯白
                           # （水印 RGB≈244 会被屏蔽，正文深色文字保留）
 DET_LIMIT_MAX = 1600      # 检测输入长边上限：超过则由横向分块切分，不整体缩小
 TILE_SIZE = 1024          # 分块 OCR 的条带高度（像素）
@@ -237,7 +241,7 @@ def reading_order_lines(results):
 def _char_overlap(left, right):
     """left 尾部与 right 头部的最长公共字符数（>=1 才说明两段真的读到了同一批字）。
     只有字符级重叠才能证明是切断重复，仅框相交可能是同一行的两个不同词"""
-    for n in range(min(len(left), len(right), 16), 0, -1):
+    for n in range(min(len(left), len(right)), 0, -1):
         if left[-n:] == right[:n]:
             return n
     return 0
@@ -283,18 +287,11 @@ def merge_overlaps(results):
             if x1 >= qx2 or qx1 >= x2:
                 continue
             # 保证 left/right 与片段顺序一致：按从左到右拼接
-            if x1 < qx1:
-                box, pbox = pbox, box
-                text, ptext = ptext, text
-                score, pscore = pscore, score
-                x1, y1, x2, y2 = _box_rect(box)
-                qx1, qy1, qx2, qy2 = _box_rect(pbox)
-            # 只在左片段尾部与右片段头部读到相同字符时才裁剪重叠区：
-            # 按像素比例估算容易误删真实字符（如顿号），字符级重叠才是切断重复的铁证
-            drop = _char_overlap(ptext, text)
-            if drop == 0:
+            left, right = (text, ptext) if x1 < qx1 else (ptext, text)
+            drop = _char_overlap(left, right)
+            if not drop:
                 continue
-            new_text = ptext[:len(ptext) - drop] + text
+            new_text = left + right[drop:]
             new_box = [[min(qx1, x1), min(qy1, y1)], [max(qx2, x2), min(qy1, y1)],
                        [max(qx2, x2), max(qy2, y2)], [min(qx1, x1), max(qy2, y2)]]
             stitched[j] = [new_box, new_text, max(pscore, score)]
@@ -305,9 +302,7 @@ def merge_overlaps(results):
 
 
 def ocr_with_tiles(img_arr):
-    """分块 OCR：按整宽水平条带切分大图分别识别再合并。
-    只纵向切条、不横向切断行——横向切断长行会让同一行变成两段重叠片段，
-    既重复输出又在边界处错字（纵向切分至多整行重复，可被去重规则消除）"""
+    """横纵双向分块，识别后还原到截图坐标并缝合重叠文字。"""
     h, w = img_arr.shape[:2]
     call_kw = dict(box_thresh=DET_BOX_THRES, unclip_ratio=DET_UNCLIP)
     xs = [0] if w <= H_TILE_SIZE else band_starts(w, H_TILE_SIZE, TILE_OVERLAP)
@@ -326,6 +321,8 @@ def ocr_with_tiles(img_arr):
                 shifted = [[p[0] + x, p[1] + y] for p in box]
                 results.append([shifted, text, float(score)])
     return merge_overlaps(results)
+
+
 def remove_watermark(img):
     """基于 RGB 三通道阈值屏蔽浅色水印：
     R、G、B 都大于 WM_RGB_THRES 的像素（如 RGB≈244 的淡灰水印）统一置为纯白，
@@ -339,16 +336,19 @@ def remove_watermark(img):
 
 
 def prepare_for_ocr(img):
-    """识别前预处理：屏蔽浅色水印。
-    刻意不做放大——实测预放大（2~3 倍）会让检测框在词内断裂并误识
-    （"Harness"→"Harmess"、"文字"→"又字"、顿号读成逗号），
-    小字分辨率交给引擎的 det_limit_type=max 与分块策略保证"""
-    return remove_watermark(img)
+    """保留原分辨率。仅在整幅图亮度差较小时拉伸对比度，避免放大轻微噪声。"""
+    image = remove_watermark(img)
+    gray = image.convert("L")
+    low, high = gray.getextrema()
+    if 16 <= high - low < 96:
+        return ImageOps.autocontrast(gray).convert("RGB")
+    return image
 
 
 def recognize(img):
     """完整识别流水线：预处理 → 分块识别 → 置信度过滤 → 高频误识纠错 → 书写顺序整理"""
-    result = ocr_with_tiles(np.array(prepare_for_ocr(img)))
+    # RapidOCR 的三通道 numpy 输入使用 BGR。
+    result = ocr_with_tiles(np.asarray(prepare_for_ocr(img))[:, :, ::-1].copy())
     cleaned = []
     for box, text, score in result:
         if score < CONF_THRES:
@@ -365,7 +365,8 @@ import os
 # 检测输入长边统一压到 DET_LIMIT_MAX（limit_type=max）：实测比 min/1280 更稳——
 # 小图不会只被勉强放大到 1280 而漏字，大图也不会以超过 1600 的长边进模型导致整行漏检
 # 优先用 DirectML（NVIDIA/Intel GPU）加速；环境不支持或设 OCR_FORCE_CPU=1 时用 CPU
-ENGINE_KW = dict(text_score=0.4, det_limit_side_len=DET_LIMIT_MAX, det_limit_type="max")
+ENGINE_KW = dict(text_score=0.4, det_limit_side_len=DET_LIMIT_MAX, det_limit_type="max",
+                 intra_op_num_threads=min(4, os.cpu_count() or 1), inter_op_num_threads=1)
 
 _force_cpu = os.environ.get("OCR_FORCE_CPU") == "1"
 try:
@@ -628,6 +629,11 @@ class FrameWindow(EdgeResizeMixin, QWidget):
         self.active = active
         self.update()
 
+    def set_click_through(self, enabled):
+        """固定取景范围，让鼠标操作落在下方的窗口。切换窗口标志后需重新显示。"""
+        self.setWindowFlag(Qt.WindowTransparentForInput, enabled)
+        self.show()
+
     def _tick_pulse(self):
         """边框呼吸：来回渐变的不透明度，让『正在识别』更直观"""
         self._pulse += 0.04 * self._pulse_dir
@@ -758,11 +764,11 @@ class ResultPanel(EdgeResizeMixin, QWidget):
         title.setObjectName("winTitle")
         head.addWidget(title)
         head.addSpacing(4)
-        sub = QLabel("实时截屏 · 自动去重")
+        sub = QLabel("画面变化时识别")
         sub.setObjectName("winSub")
         head.addWidget(sub)
         head.addStretch(1)
-        close_btn = QPushButton("✕")
+        close_btn = QPushButton("×")
         close_btn.setObjectName("closeBtn")
         close_btn.setFixedSize(24, 21)
         close_btn.setCursor(Qt.PointingHandCursor)
@@ -771,7 +777,7 @@ class ResultPanel(EdgeResizeMixin, QWidget):
         layout.addLayout(head)
 
         # 结果显示
-        self.text_edit = QTextEdit()
+        self.text_edit = QPlainTextEdit()
         self.text_edit.setReadOnly(True)
         self.text_edit.setPlaceholderText(
             "把取景框拖到屏幕任意位置，识别内容会实时出现在这里…")
@@ -781,40 +787,54 @@ class ResultPanel(EdgeResizeMixin, QWidget):
         # 状态行
         self.status = QLabel()
         self.status.setObjectName("status")
-        self.status.setMinimumWidth(206)   # 固定最小宽度：状态文案变化时不抖动
+        self.status.setWordWrap(True)
         self.status.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        head_status = QHBoxLayout()
-        head_status.addWidget(self.status)
-        head_status.addStretch(1)
-        layout.addLayout(head_status)
+        layout.addWidget(self.status)
 
         # 控制行
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(8)
-        self.auto_scroll = QCheckBox("自动滚动到底部")
+        self.auto_scroll = QCheckBox("自动滚动")
         self.auto_scroll.setChecked(True)
-        self.pause_btn = QPushButton("❚❚ 暂停")
+        self.scan_btn = QPushButton("立即识别")
+        self.scan_btn.setObjectName("scan")
+        self.scan_btn.setShortcut("F8")
+        self.scan_btn.setToolTip("立即识别一次，暂停时也可用 (F8)")
+        self.copy_btn = QPushButton("复制最新")
+        self.copy_btn.setObjectName("copy")
+        self.copy_btn.setShortcut("Ctrl+Shift+C")
+        self.copy_btn.setToolTip("复制最近一次非空结果 (Ctrl+Shift+C)")
+        self.copy_btn.setEnabled(False)
+        self.pause_btn = QPushButton("暂停")
         self.clear_btn = QPushButton("清空")
         self.export_btn = QPushButton("导出 TXT")
-        for btn in (self.pause_btn, self.clear_btn, self.export_btn):
+        for btn in (self.scan_btn, self.copy_btn, self.pause_btn,
+                    self.clear_btn, self.export_btn):
             btn.setCursor(Qt.PointingHandCursor)
             btn.setFlat(True)
         self.export_btn.setDefault(False)
-        ctrl_row.addWidget(self.auto_scroll)
+        ctrl_row.addWidget(self.scan_btn)
+        ctrl_row.addWidget(self.copy_btn)
         ctrl_row.addStretch(1)
         ctrl_row.addWidget(self.pause_btn)
-        ctrl_row.addWidget(self.clear_btn)
-        ctrl_row.addWidget(self.export_btn)
         layout.addLayout(ctrl_row)
 
-        # 作者水印
-        wm_row = QHBoxLayout()
-        wm_row.setSpacing(0)
-        wm_row.addStretch(1)
+        file_row = QHBoxLayout()
+        file_row.addWidget(self.auto_scroll)
+        file_row.addStretch(1)
+        file_row.addWidget(self.clear_btn)
+        file_row.addWidget(self.export_btn)
+        layout.addLayout(file_row)
+        footer = QHBoxLayout()
+        self.click_through = QCheckBox("鼠标穿透")
+        self.click_through.setToolTip("固定取景框，允许点击和滚动下方内容。取消勾选后可移动或缩放。")
+        self.click_through.toggled.connect(self.frame_window.set_click_through)
+        footer.addWidget(self.click_through)
+        footer.addStretch(1)
         watermark = QLabel(WATERMARK)
         watermark.setObjectName("watermark")
-        wm_row.addWidget(watermark)
-        layout.addLayout(wm_row)
+        footer.addWidget(watermark)
+        layout.addLayout(footer)
 
         close_btn.clicked.connect(QApplication.quit)
         self._head_height = 34          # 标题行高度：仅此区域可拖动窗口
@@ -823,69 +843,100 @@ class ResultPanel(EdgeResizeMixin, QWidget):
         self._init_edge_resize(extra_watch=(card, self.text_edit))
         # 标题栏以外是文本区/按钮，按下交还给子控件，不触发窗口拖动
         self._panel_card = card
-        self._set_status(f"就绪 · 每 {INTERVAL_MS // 1000} 秒识别一次")
+        self._set_status("就绪 · F8 立即识别")
         self._update_dot()
-        # 后台识别线程
-        self.worker = OcrWorker(self)
-        self.worker.finished_ocr.connect(self.on_ocr_done)
+        self.worker = None
+        self._last_image = None
+        self._last_text = None
 
         # 定时器：每 INTERVAL_MS 截屏一次
         self.timer = QTimer(self)
         self.timer.setInterval(INTERVAL_MS)
         self.timer.timeout.connect(self.tick)
 
+        self.scan_btn.clicked.connect(lambda: self.tick(manual=True))
+        self.copy_btn.clicked.connect(self.copy_latest)
         self.pause_btn.clicked.connect(self.toggle_pause)
         self.clear_btn.clicked.connect(self.clear_results)
         self.export_btn.clicked.connect(self.export_txt)
 
         self.timer.start()
 
-    def tick(self):
-        """截取识别框区域并启动识别"""
-        if self.paused or self.worker.running:
+    def tick(self, manual=False):
+        """只在主线程读取窗口坐标。一次最多运行一个任务，避免积压过期画面。"""
+        if self.worker is not None or (self.paused and not manual):
             return
-        r = self.frame_window.region()
-        m = CAPTURE_MARGIN
-        try:
-            # 向内收缩 m 像素，避免把识别框红边拍进去；all_screens 支持多显示器
-            img = ImageGrab.grab(
-                bbox=(r.left() + m, r.top() + m,
-                      r.left() + r.width() - m, r.top() + r.height() - m),
-                all_screens=True)
-        except Exception as e:
-            self.status.setText(f"截屏失败: {e}")
+        if self.frame_window._press_geo is not None:
             return
-        self.worker.image = img
+        previous = None if manual else self._last_image
+        self.worker = OcrWorker(self.frame_window.region(), previous)
+        self.worker.finished.connect(self.on_ocr_done)
+        self.scan_btn.setEnabled(False)
+        if manual:
+            self._set_status("正在识别…")
         self.worker.start()
 
-    def on_ocr_done(self, lines, elapsed):
-        """把识别结果（已按书写顺序整理）追加显示"""
-        if lines:
-            content = "\n".join(lines)
-            # 内容与上次相同时不重复追加（避免常驻截屏刷屏）
-            if content != getattr(self, "_last_text", None):
-                self._last_text = content
-                self.text_edit.append(content)
-                self._set_status(f"识别完成 · {len(lines)} 行 · {elapsed:.2f}s")
-            else:
-                self._set_status(f"内容未变化 · {elapsed:.2f}s")
-        if self.auto_scroll.isChecked():
-            sb = self.text_edit.verticalScrollBar()
-            sb.setValue(sb.maximum())
+    def on_ocr_done(self):
+        job = self.worker
+        self.worker = None
+        self.scan_btn.setEnabled(True)
+        if job.discard:
+            return
+        if job.region != self.frame_window.region():
+            self._set_status("取景框已移动")
+            return
+        if job.error:
+            self._set_status(job.error)
+            return
+        if job.lines is None:
+            self._set_status("画面未变 · 已跳过识别")
+            return
+        self._last_image = job.image
+        if not job.lines:
+            self._set_status("未检测到文字")
+            return
+        content = "\n".join(job.lines)
+        if content == self._last_text:
+            self._set_status("文字未变 · 已去重")
+            return
+        self._last_text = content
+        self.copy_btn.setEnabled(True)
+        sb = self.text_edit.verticalScrollBar()
+        scroll_pos = sb.value()
+        self.text_edit.appendPlainText(content)
+        sb.setValue(sb.maximum() if self.auto_scroll.isChecked() else scroll_pos)
+        self._set_status(f"识别完成 · {len(job.lines)} 行 · {job.elapsed:.2f}s")
+
+    def copy_latest(self):
+        QApplication.clipboard().setText(self._last_text)
+        self._set_status("已复制最新结果")
 
     def clear_results(self):
         """清空结果并重置去重记录"""
+        if self.worker is not None:
+            self.worker.discard = True
         self.text_edit.clear()
+        self.copy_btn.setEnabled(False)
+        self._last_image = None
         self._last_text = None
         self._set_status("已清空，等待下一次识别")
 
     def toggle_pause(self):
         self.paused = not self.paused
+        if self.paused and self.worker is not None:
+            self.worker.discard = True
         self._set_status("已暂停 · 点击继续" if self.paused else "已继续识别")
-        self.pause_btn.setText("▶ 继续" if self.paused else "❚❚ 暂停")
+        self.pause_btn.setText("继续" if self.paused else "暂停")
         # 取景框配色随暂停状态联动
         self.frame_window.set_active(not self.paused)
         self._update_dot()
+        if not self.paused:
+            self.tick()
+
+    def shutdown(self):
+        self.timer.stop()
+        if self.worker is not None:
+            self.worker.wait()
 
     # ---------- 外观 ----------
     def _set_status(self, text):
@@ -947,35 +998,32 @@ class ResultPanel(EdgeResizeMixin, QWidget):
 
 
 class OcrWorker(QThread):
-    """后台识别线程：OCR 单次耗时几百毫秒以上，放主线程会让界面卡住"""
-    finished_ocr = pyqtSignal(list, float)   # (文本行列表, 耗时秒)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.image = None
-        self.running = False
-
-    def start(self, *args, **kwargs):
-        """在进入 run() 之前就把 running 置位，避免定时器重复启动同一线程"""
-        if self.running:
-            return
-        self.running = True
-        super().start(*args, **kwargs)
+    """单次后台截屏和识别。只有主线程接受结果后才会更新缓存。"""
+    def __init__(self, region, previous):
+        super().__init__()
+        self.region = region
+        self.previous = previous
+        self.discard = False
+        self.error = None
+        self.lines = None  # None 为跳过推理，[] 为未识别到文字
 
     def run(self):
-        img = self.image
-        if img is None:
-            self.running = False
-            return
+        r = self.region
+        m = CAPTURE_MARGIN
+        t0 = time.perf_counter()
+        stage = "截屏"
         try:
-            t0 = time.perf_counter()
-            lines = recognize(img)
-            elapsed = time.perf_counter() - t0
-            self.finished_ocr.emit(lines, elapsed)
+            self.image = ImageGrab.grab(
+                bbox=(r.left() + m, r.top() + m,
+                      r.left() + r.width() - m, r.top() + r.height() - m),
+                all_screens=True)
+            if self.image == self.previous:
+                return
+            stage = "识别"
+            self.lines = recognize(self.image)
+            self.elapsed = time.perf_counter() - t0
         except Exception as e:
-            print(f"[OCR] 识别失败: {e}")
-        finally:
-            self.running = False
+            self.error = f"{stage}失败：{e}"
 
 
 def main():
@@ -998,6 +1046,7 @@ def main():
     frame.show()
 
     panel = ResultPanel(frame)
+    app.aboutToQuit.connect(panel.shutdown)
     # resize 要算上四周的投影留白，卡片本体才是 420x400
     panel.resize(420 + PANEL_SHADOW * 2, 400 + PANEL_SHADOW * 2)
     # 定位基准是识别区（可见框线），不是含缩放留白的窗口外沿

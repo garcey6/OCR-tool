@@ -10,6 +10,30 @@ import ocr
 
 
 class RecognitionTests(unittest.TestCase):
+    def test_solid_image_skips_engine(self):
+        with patch.object(ocr, "engine", return_value=(None, None)) as engine:
+            self.assertEqual(ocr.recognize(Image.new("RGB", (500, 500), "#181818")), [])
+            engine.assert_not_called()
+
+    def test_trim_keeps_edge_pixels_and_padding(self):
+        image = Image.new("RGB", (1900, 1060), "white")
+        image.putpixel((1899, 0), (0, 0, 255))
+        image.putpixel((1850, 50), (255, 0, 0))
+        with patch.object(ocr, "ocr_with_tiles", return_value=[]) as tiles:
+            ocr.recognize(image)
+            pixels = tiles.call_args.args[0]
+            self.assertLess(pixels.shape[1], 200)
+            self.assertGreater(pixels.shape[0], 80)
+            self.assertEqual(pixels[0, -1].tolist(), [255, 0, 0])
+            self.assertEqual(pixels[50, -50].tolist(), [0, 0, 255])
+
+    def test_full_hd_uses_one_vertical_band(self):
+        with patch.object(ocr, "engine", return_value=(None, None)) as engine:
+            ocr.ocr_with_tiles(ocr.np.zeros((1080, 1920, 3), dtype="uint8"))
+            self.assertEqual(engine.call_count, 2)
+            for call in engine.call_args_list:
+                self.assertEqual(call.args[0].shape[0], 1080)
+
     def test_faint_text_survives_but_watermark_does_not(self):
         image = Image.new("RGB", (3, 1), "white")
         image.putpixel((0, 0), (220,) * 3)
@@ -75,7 +99,7 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(self.panel.text_edit.toPlainText(), "")
         self.panel.tick()
         self.assertEqual(self.grab.call_count, 1)
-        self.panel.scan_btn.click()
+        self.panel.scan_action.trigger()
         self.finish()
         self.assertTrue(self.panel.paused)
         self.panel.copy_btn.click()
@@ -87,7 +111,7 @@ class LiveTests(unittest.TestCase):
         self.panel.tick()
         self.finish()
         self.assertEqual(self.grab.call_count, 1)
-        self.panel.scan_btn.click()
+        self.panel.scan_action.trigger()
         self.finish()
         self.panel.copy_btn.click()
         self.assertEqual(self.app.clipboard().text(), "第二屏")
@@ -110,11 +134,32 @@ class LiveTests(unittest.TestCase):
         self.frame.show()
         region = self.frame.region()
         for enabled in (True, False):
-            self.panel.click_through.click()
+            self.panel.click_through.trigger()
             self.assertEqual(bool(self.frame.windowFlags() & ocr.Qt.WindowTransparentForInput),
                              enabled)
             self.assertEqual(self.frame.region(), region)
         self.frame.close()
+
+    def test_compact_controls_and_menu(self):
+        buttons = self.panel.findChildren(ocr.QPushButton)
+        self.assertEqual({b.text() for b in buttons}, {"复制最新", "暂停", "更多", "×"})
+        actions = {a.text(): a for a in self.panel.more_btn.menu().actions()}
+        self.assertEqual(actions["立即识别"].shortcut().toString(), "F8")
+        self.assertTrue(actions["自动滚动"].isChecked())
+        self.assertFalse(actions["鼠标穿透"].isChecked())
+        self.panel.tick()
+        self.finish()
+        actions["清空记录"].trigger()
+        self.assertEqual(self.panel.text_edit.toPlainText(), "")
+        self.assertFalse(self.panel.copy_btn.isEnabled())
+
+    def test_release_scans_without_waiting_for_timer(self):
+        self.frame.on_edge_release()
+        self.finish()
+        self.assertEqual(self.grab.call_count, 1)
+        self.panel.toggle_pause()
+        self.frame.on_edge_release()
+        self.assertIsNone(self.panel.worker)
 
     def test_clear_and_move_discard_pending_results(self):
         self.panel.tick()

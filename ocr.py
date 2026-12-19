@@ -9,17 +9,17 @@
 import sys
 import time
 import numpy as np
-from PyQt5.QtCore import (Qt, QTimer, QThread, QRect, QRectF,
+from PyQt5.QtCore import (Qt, QTimer, QThread, pyqtSignal, QRect, QRectF,
                           QPointF, QEvent)
 from PyQt5.QtGui import QColor, QPainter, QPen, QPainterPath
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPlainTextEdit,
-    QLabel, QPushButton, QCheckBox, QFileDialog, QFrame
+    QLabel, QPushButton, QMenu, QFileDialog, QFrame
 )
 
 # OCR 引擎（RapidOCR：模型随包附带，无需联网下载）
 from rapidocr_onnxruntime import RapidOCR
-from PIL import ImageGrab, Image, ImageOps
+from PIL import ImageChops, ImageGrab, Image, ImageOps
 
 # ---------------- 配置 ----------------
 DEFAULT_SIZE = 500        # 识别框默认边长（像素）
@@ -48,7 +48,7 @@ FRAME_HIT_ALPHA = 1
 # ---- 结果浮窗外观 ----
 PANEL_SHADOW = 22         # 卡片外投影半径（同时作为窗口留白，避免投影被裁切）
 PANEL_RADIUS = 14         # 卡片圆角
-WATERMARK = "garcey6开发"   # 作者水印：显示在浮窗并写入导出文件
+WATERMARK = "garcey6开发"   # 作者署名：浮窗标题提示与导出文件
 
 # 深色卡片主题：统一控件配色，避免原生控件在深色卡片上突兀
 PANEL_QSS = """
@@ -62,10 +62,7 @@ QFrame#card {
     border-radius: 14px;
 }
 QLabel#winTitle  { color: #e8ecf3; font-size: 13px; font-weight: 600; }
-QLabel#winSub    { color: #7c8698; font-size: 11px; }
-QLabel#status    { color: #9fb6d4; font-size: 11px; padding: 3px 8px;
-                   background: rgba(255, 255, 255, 14); border-radius: 9px; }
-QLabel#watermark { color: #5c6779; font-size: 10px; }
+QLabel#status    { color: #a3aec0; font-size: 12px; }
 QPlainTextEdit {
     background: rgba(12, 14, 19, 200);
     color: #dfe6f0;
@@ -73,7 +70,7 @@ QPlainTextEdit {
     border-radius: 10px;
     padding: 8px 10px;
     font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
-    font-size: 12px;
+    font-size: 14px;
     selection-background-color: rgba(0, 209, 255, 110);
 }
 QPlainTextEdit:focus { border: 1px solid rgba(0, 209, 255, 130); }
@@ -89,26 +86,23 @@ QPushButton {
 QPushButton:hover   { background: rgba(0, 209, 255, 42);
                       border: 1px solid rgba(0, 209, 255, 120); color: #ffffff; }
 QPushButton:pressed { background: rgba(0, 209, 255, 78); }
-QPushButton#scan { color: #091b24; background: #55d9f4; font-weight: 600; }
-QPushButton#scan:hover { background: #81e7fb; }
-QPushButton#scan:pressed { background: #36b9d6; }
+QPushButton#copy:enabled { color: #091b24; background: #55d9f4; font-weight: 600; }
+QPushButton#copy:enabled:hover { background: #81e7fb; }
+QPushButton#copy:enabled:pressed { background: #36b9d6; }
 QPushButton#titleBtn, QPushButton#closeBtn {
     background: transparent; border: none; color: #8b95a6;
     padding: 2px 6px; font-size: 13px; border-radius: 7px;
 }
 QPushButton#titleBtn:hover { background: rgba(255, 255, 255, 26); color: #ffffff; }
 QPushButton#closeBtn:hover { background: rgba(232, 72, 72, 210); color: #ffffff; }
-QCheckBox { color: #9aa5b6; font-size: 12px; spacing: 6px; }
-QCheckBox::indicator {
-    width: 14px; height: 14px; border-radius: 4px;
-    border: 1px solid rgba(255, 255, 255, 60);
-    background: rgba(255, 255, 255, 14);
-}
-QCheckBox::indicator:checked {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 #38d9f8, stop:1 #4f8bff);
-    border: 1px solid rgba(0, 209, 255, 180);
-}
+QPushButton#titleBtn { color: #bdc7d6; font-size: 12px; }
+QPushButton#titleBtn::menu-indicator { image: none; width: 0px; }
+QMenu { background: #222732; color: #e8ecf3; border: 1px solid #414956;
+        padding: 5px; font-size: 13px; }
+QMenu::item { padding: 7px 20px 7px 28px; border-radius: 4px; }
+QMenu::item:selected { background: #364458; }
+QMenu::item:disabled { color: #8992a2; }
+QMenu::separator { height: 1px; background: #394150; margin: 4px 8px; }
 QScrollBar:vertical { background: transparent; width: 9px; margin: 2px; }
 QScrollBar::handle:vertical {
     background: rgba(255, 255, 255, 46); border-radius: 4px; min-height: 28px;
@@ -124,11 +118,11 @@ CONF_THRES = 0.5          # 置信度阈值（切块缝合稳定后误识减少�
 WM_RGB_THRES = 239        # 水印屏蔽阈值：R、G、B 三个通道都大于该值的像素置为纯白
                           # （水印 RGB≈244 会被屏蔽，正文深色文字保留）
 DET_LIMIT_MAX = 1600      # 检测输入长边上限：超过则由横向分块切分，不整体缩小
-TILE_SIZE = 1024          # 分块 OCR 的条带高度（像素）
+TILE_SIZE = 1400          # 1080p 截图只需一条纵向分区，避免上下重复识别
 TILE_OVERLAP = 160        # 条带重叠区：跨边界的小字不会被切断丢失
 H_TILE_SIZE = 1400        # 横向切分宽度：超过该宽度检测会漏整行，切块后靠缝合还原长行
 DET_BOX_THRES = 0.4       # 检测框阈值（默认 0.5）：调低提升小字召回率
-DET_UNCLIP = 1.8          # 检测框扩张系数（默认 1.6）：小字框扩张更完整
+DET_UNCLIP = 1.6          # 保留字形边缘，减少小字框内的背景
 
 # 截屏场景高频误识别纠错表（可按需扩充）
 CORRECT_MAP = {
@@ -345,8 +339,27 @@ def prepare_for_ocr(img):
     return image
 
 
+def trim_background(img):
+    """裁去纯色边缘，保留文字周围的上下文。整幅纯色时无需推理。"""
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    background = Image.new("RGB", img.size, img.getpixel((0, 0)))
+    bounds = ImageChops.difference(img, background).getbbox()
+    if bounds is None:
+        return None
+    left, top, right, bottom = bounds
+    pad = 48
+    if max(left, top, img.width - right, img.height - bottom) > pad:
+        return img.crop((max(0, left - pad), max(0, top - pad),
+                         min(img.width, right + pad), min(img.height, bottom + pad)))
+    return img
+
+
 def recognize(img):
     """完整识别流水线：预处理 → 分块识别 → 置信度过滤 → 高频误识纠错 → 书写顺序整理"""
+    img = trim_background(img)
+    if img is None:
+        return []
     # RapidOCR 的三通道 numpy 输入使用 BGR。
     result = ocr_with_tiles(np.asarray(prepare_for_ocr(img))[:, :, ::-1].copy())
     cleaned = []
@@ -592,6 +605,7 @@ class EdgeResizeMixin:
 class FrameWindow(EdgeResizeMixin, QWidget):
     """可移动、可缩放的透明识别框：框内任意位置可拖动，缩放热区整圈在框线外侧。
     窗口比识别区向外多出 FRAME_GRIP 的透明留白承载缩放手柄，识别区域本身不含任何缩放手柄。"""
+    region_released = pyqtSignal()
     # 可见框线在窗口内 FRAME_GRIP 处，手柄跨框线：[-FRAME_GRIP, +FRAME_GRIP_IN)
     edge_inset = FRAME_GRIP
     edge_outward = FRAME_GRIP
@@ -707,6 +721,9 @@ class FrameWindow(EdgeResizeMixin, QWidget):
     def on_body_press(self):
         self.setCursor(Qt.ClosedHandCursor)
 
+    def on_edge_release(self):
+        self.region_released.emit()
+
     def mousePressEvent(self, event):
         self.edge_mouse_press(event)
 
@@ -760,14 +777,18 @@ class ResultPanel(EdgeResizeMixin, QWidget):
         self.dot = QLabel()
         self.dot.setFixedSize(9, 9)
         head.addWidget(self.dot)
-        title = QLabel("框内实时识别")
-        title.setObjectName("winTitle")
-        head.addWidget(title)
-        head.addSpacing(4)
-        sub = QLabel("画面变化时识别")
-        sub.setObjectName("winSub")
-        head.addWidget(sub)
+        self.title = QLabel("实时识别")
+        self.title.setObjectName("winTitle")
+        self.title.setToolTip(WATERMARK)
+        head.addWidget(self.title)
         head.addStretch(1)
+        self.more_btn = QPushButton("更多")
+        self.more_btn.setObjectName("titleBtn")
+        self.more_btn.setFixedSize(52, 24)
+        self.more_btn.setCursor(Qt.PointingHandCursor)
+        self.more_btn.setAccessibleName("更多操作")
+        self.more_btn.setToolTip("更多操作")
+        head.addWidget(self.more_btn)
         close_btn = QPushButton("×")
         close_btn.setObjectName("closeBtn")
         close_btn.setFixedSize(24, 21)
@@ -779,62 +800,44 @@ class ResultPanel(EdgeResizeMixin, QWidget):
         # 结果显示
         self.text_edit = QPlainTextEdit()
         self.text_edit.setReadOnly(True)
-        self.text_edit.setPlaceholderText(
-            "把取景框拖到屏幕任意位置，识别内容会实时出现在这里…")
+        self.text_edit.setPlaceholderText("将取景框拖到文字上，即可自动识别")
         self.text_edit.setFrameShape(QFrame.NoFrame)
         layout.addWidget(self.text_edit)
 
-        # 状态行
-        self.status = QLabel()
-        self.status.setObjectName("status")
-        self.status.setWordWrap(True)
-        self.status.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        layout.addWidget(self.status)
-
-        # 控制行
+        # 状态和常用操作共用一行
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(8)
-        self.auto_scroll = QCheckBox("自动滚动")
-        self.auto_scroll.setChecked(True)
-        self.scan_btn = QPushButton("立即识别")
-        self.scan_btn.setObjectName("scan")
-        self.scan_btn.setShortcut("F8")
-        self.scan_btn.setToolTip("立即识别一次，暂停时也可用 (F8)")
+        self.status = QLabel()
+        self.status.setObjectName("status")
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        self.status.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        ctrl_row.addWidget(self.status, 1)
+        self.pause_btn = QPushButton("暂停")
         self.copy_btn = QPushButton("复制最新")
         self.copy_btn.setObjectName("copy")
         self.copy_btn.setShortcut("Ctrl+Shift+C")
         self.copy_btn.setToolTip("复制最近一次非空结果 (Ctrl+Shift+C)")
         self.copy_btn.setEnabled(False)
-        self.pause_btn = QPushButton("暂停")
-        self.clear_btn = QPushButton("清空")
-        self.export_btn = QPushButton("导出 TXT")
-        for btn in (self.scan_btn, self.copy_btn, self.pause_btn,
-                    self.clear_btn, self.export_btn):
+        for btn in (self.pause_btn, self.copy_btn):
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setFlat(True)
-        self.export_btn.setDefault(False)
-        ctrl_row.addWidget(self.scan_btn)
-        ctrl_row.addWidget(self.copy_btn)
-        ctrl_row.addStretch(1)
-        ctrl_row.addWidget(self.pause_btn)
+            ctrl_row.addWidget(btn)
         layout.addLayout(ctrl_row)
 
-        file_row = QHBoxLayout()
-        file_row.addWidget(self.auto_scroll)
-        file_row.addStretch(1)
-        file_row.addWidget(self.clear_btn)
-        file_row.addWidget(self.export_btn)
-        layout.addLayout(file_row)
-        footer = QHBoxLayout()
-        self.click_through = QCheckBox("鼠标穿透")
-        self.click_through.setToolTip("固定取景框，允许点击和滚动下方内容。取消勾选后可移动或缩放。")
+        menu = QMenu(self)
+        self.more_btn.setMenu(menu)
+        self.scan_action = menu.addAction("立即识别", lambda: self.tick(manual=True), "F8")
+        self.addAction(self.scan_action)
+        menu.addAction("导出 TXT", self.export_txt)
+        menu.addSeparator()
+        self.auto_scroll = menu.addAction("自动滚动")
+        self.auto_scroll.setCheckable(True)
+        self.auto_scroll.setChecked(True)
+        self.click_through = menu.addAction("鼠标穿透")
+        self.click_through.setCheckable(True)
         self.click_through.toggled.connect(self.frame_window.set_click_through)
-        footer.addWidget(self.click_through)
-        footer.addStretch(1)
-        watermark = QLabel(WATERMARK)
-        watermark.setObjectName("watermark")
-        footer.addWidget(watermark)
-        layout.addLayout(footer)
+        menu.addSeparator()
+        menu.addAction("清空记录", self.clear_results)
 
         close_btn.clicked.connect(QApplication.quit)
         self._head_height = 34          # 标题行高度：仅此区域可拖动窗口
@@ -843,7 +846,7 @@ class ResultPanel(EdgeResizeMixin, QWidget):
         self._init_edge_resize(extra_watch=(card, self.text_edit))
         # 标题栏以外是文本区/按钮，按下交还给子控件，不触发窗口拖动
         self._panel_card = card
-        self._set_status("就绪 · F8 立即识别")
+        self._set_status("等待文字")
         self._update_dot()
         self.worker = None
         self._last_image = None
@@ -853,12 +856,10 @@ class ResultPanel(EdgeResizeMixin, QWidget):
         self.timer = QTimer(self)
         self.timer.setInterval(INTERVAL_MS)
         self.timer.timeout.connect(self.tick)
+        self.frame_window.region_released.connect(self.tick)
 
-        self.scan_btn.clicked.connect(lambda: self.tick(manual=True))
         self.copy_btn.clicked.connect(self.copy_latest)
         self.pause_btn.clicked.connect(self.toggle_pause)
-        self.clear_btn.clicked.connect(self.clear_results)
-        self.export_btn.clicked.connect(self.export_txt)
 
         self.timer.start()
 
@@ -871,7 +872,7 @@ class ResultPanel(EdgeResizeMixin, QWidget):
         previous = None if manual else self._last_image
         self.worker = OcrWorker(self.frame_window.region(), previous)
         self.worker.finished.connect(self.on_ocr_done)
-        self.scan_btn.setEnabled(False)
+        self.scan_action.setEnabled(False)
         if manual:
             self._set_status("正在识别…")
         self.worker.start()
@@ -879,17 +880,18 @@ class ResultPanel(EdgeResizeMixin, QWidget):
     def on_ocr_done(self):
         job = self.worker
         self.worker = None
-        self.scan_btn.setEnabled(True)
+        self.scan_action.setEnabled(True)
         if job.discard:
             return
         if job.region != self.frame_window.region():
             self._set_status("取景框已移动")
             return
         if job.error:
-            self._set_status(job.error)
+            self._set_status(job.error.split("：", 1)[0])
+            self.status.setToolTip(job.error)
             return
         if job.lines is None:
-            self._set_status("画面未变 · 已跳过识别")
+            self._set_status("画面未变")
             return
         self._last_image = job.image
         if not job.lines:
@@ -897,7 +899,7 @@ class ResultPanel(EdgeResizeMixin, QWidget):
             return
         content = "\n".join(job.lines)
         if content == self._last_text:
-            self._set_status("文字未变 · 已去重")
+            self._set_status("文字未变")
             return
         self._last_text = content
         self.copy_btn.setEnabled(True)
@@ -905,11 +907,11 @@ class ResultPanel(EdgeResizeMixin, QWidget):
         scroll_pos = sb.value()
         self.text_edit.appendPlainText(content)
         sb.setValue(sb.maximum() if self.auto_scroll.isChecked() else scroll_pos)
-        self._set_status(f"识别完成 · {len(job.lines)} 行 · {job.elapsed:.2f}s")
+        self._set_status(f"{len(job.lines)} 行 · {job.elapsed:.2f}s")
 
     def copy_latest(self):
         QApplication.clipboard().setText(self._last_text)
-        self._set_status("已复制最新结果")
+        self._set_status("已复制")
 
     def clear_results(self):
         """清空结果并重置去重记录"""
@@ -919,13 +921,14 @@ class ResultPanel(EdgeResizeMixin, QWidget):
         self.copy_btn.setEnabled(False)
         self._last_image = None
         self._last_text = None
-        self._set_status("已清空，等待下一次识别")
+        self._set_status("已清空")
 
     def toggle_pause(self):
         self.paused = not self.paused
         if self.paused and self.worker is not None:
             self.worker.discard = True
-        self._set_status("已暂停 · 点击继续" if self.paused else "已继续识别")
+        self.title.setText("已暂停" if self.paused else "实时识别")
+        self._set_status("F8 识别一次" if self.paused else "等待文字")
         self.pause_btn.setText("继续" if self.paused else "暂停")
         # 取景框配色随暂停状态联动
         self.frame_window.set_active(not self.paused)
@@ -940,7 +943,8 @@ class ResultPanel(EdgeResizeMixin, QWidget):
 
     # ---------- 外观 ----------
     def _set_status(self, text):
-        self.status.setText("●  " + text)
+        self.status.setToolTip("")
+        self.status.setText(text)
 
     def _update_dot(self):
         """标题栏状态灯：识别中=青色，暂停=灰色"""
